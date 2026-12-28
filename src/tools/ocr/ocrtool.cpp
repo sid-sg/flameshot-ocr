@@ -2,9 +2,14 @@
 // SPDX-FileCopyrightText: 2017-2019 Alejandro Sirgo Rica & Contributors
 
 #include "ocrtool.h"
+#include "capturecontext.h"
+#include "capturetool.h"
 #include <QApplication>
 #include <QClipboard>
 #include <QDebug>
+#include <QPixmap>
+#include <QProcess>
+#include <QString>
 #include <leptonica/allheaders.h>
 #include <tesseract/baseapi.h>
 
@@ -47,16 +52,53 @@ void OcrTool::pressed(CaptureContext& context)
 {
     emit requestAction(REQ_CLEAR_SELECTION);
 
-    QPixmap pixmapToProcess = context.selectedScreenshotArea();
-
-    qDebug() << "OCR: Processing image size:" << pixmapToProcess.width() << "x"
+    const QPixmap pixmapToProcess = context.selectedScreenshotArea();
+    qDebug() << "OCR: Processing image size:"
+             << pixmapToProcess.width() << "x"
              << pixmapToProcess.height();
 
-    QString extractedText = performOCR(pixmapToProcess);
+    const QString extractedText = performOCR(pixmapToProcess);
 
     if (!extractedText.isEmpty()) {
-        QApplication::clipboard()->setText(extractedText);
-        qDebug() << "OCR: Text copied to clipboard";
+        const bool isWayland =
+            !qEnvironmentVariable("WAYLAND_DISPLAY").isEmpty() ||
+            qEnvironmentVariable("XDG_SESSION_TYPE") == QStringLiteral("wayland");
+
+        const QString clipTool = isWayland
+            ? QStringLiteral("wl-copy")
+            : QStringLiteral("xclip");
+
+        const QStringList clipArgs = isWayland
+            ? QStringList{}
+            : QStringList{ QStringLiteral("-selection"),
+                           QStringLiteral("clipboard") };
+
+        // Delegate clipboard ownership to an external process.
+        // QClipboard::setText() loses X11 selection ownership when
+        // CaptureWidget is destroyed in daemon mode (i3/tiling WMs).
+        // xclip/wl-copy hold ownership independently of the daemon's
+        // event loop and service SelectionRequest events until another
+        // app claims the clipboard.
+        auto* clipProc = new QProcess();
+        QObject::connect(clipProc,
+                         QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+                         clipProc,
+                         &QObject::deleteLater);
+
+        clipProc->start(clipTool, clipArgs);
+
+        if (clipProc->waitForStarted(1000)) {
+            clipProc->write(extractedText.toUtf8());
+            clipProc->closeWriteChannel();
+            qDebug() << "OCR: Text handed to" << clipTool
+                     << "for clipboard ownership";
+        } else {
+            qWarning() << "OCR:" << clipTool
+                       << "not found, falling back to QClipboard"
+                          " (may silently fail in daemon mode)";
+            QApplication::clipboard()->setText(extractedText);
+            clipProc->deleteLater();
+        }
     } else {
         qDebug() << "OCR: No text found";
     }
@@ -96,15 +138,12 @@ QString OcrTool::performOCR(const QPixmap& pixmap)
     }
 
     api.SetPageSegMode(tesseract::PSM_AUTO);
-
     api.SetVariable("debug_file", "/dev/null");
-
     api.SetImage(
       image.bits(), image.width(), image.height(), 3, image.bytesPerLine());
 
     char* outText = api.GetUTF8Text();
     QString result = QString::fromUtf8(outText);
-
     delete[] outText;
     api.End();
 
